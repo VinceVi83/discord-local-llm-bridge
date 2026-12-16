@@ -31,7 +31,7 @@ class MCPBotSSE:
     async def request(self, user_content):
         await self.connect()
         system_prompt = await self._build_system_prompt()
-        decision = await llm.acall(system_prompt, user_content, model='qwen3.8:27b')
+        decision = await llm.acall(system_prompt, user_content, model='Qwen4-35B-A3B')
         decision = Utils.str_to_dict(decision['content'])
         logger.info(f"Decision: {decision}")
         if "error" in decision:
@@ -49,7 +49,7 @@ class MCPBotSSE:
             else:
                 text_result = str(result.content)
 
-            final_response = await llm.acall("You are a helpful assistant. Provide a clear and natural language answer to the user based on the tool output provided.", f"Initial user request: {user_content}\nExecuted tool output: {text_result}", model='qwen3.8:27b')
+            final_response = await llm.acall("You are a helpful assistant. Provide a clear and natural language answer to the user based on the tool output provided.", f"Initial user request: {user_content}\nExecuted tool output: {text_result}", model='Qwen4-35B-A3B')
             return final_response.get('content', 'I was unable to process the request.')
 
         elif action == "read_resource":

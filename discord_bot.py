@@ -429,7 +429,7 @@ class DiscordBot(commands.Bot):
                 break
             try:
                 conf = self.get_config_from_topic(task['topic'])
-                res = llm.call(conf.system_prompt, task['content'], model='qwen3.8:27b', mode='creative', timeout=300)
+                res = llm.call(conf.system_prompt, task['content'], model='Qwen4-35B-A3B', mode='creative', timeout=300)
                 res = res['content']
 
                 loop.call_soon_threadsafe(task['done_event'].set)
