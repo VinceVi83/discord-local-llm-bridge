@@ -4,7 +4,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 import asyncio
 from common.conf_manager import cfg, Utils
-from common.llm_client import llm, llm_async
+from common.llm_client import llm
 import logging
 
 logger = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ class MCPBotSSE:
     async def request(self, user_content):
         await self.connect()
         system_prompt = await self._build_system_prompt()
-        decision = await llm_async.call(system_prompt, user_content, model='qwen3.8:27b')
+        decision = await llm.acall(system_prompt, user_content, model='qwen3.8:27b')
         decision = Utils.str_to_dict(decision['content'])
         logger.info(f"Decision: {decision}")
         if "error" in decision:
@@ -49,7 +49,7 @@ class MCPBotSSE:
             else:
                 text_result = str(result.content)
 
-            final_response = await llm_async.call("You are a helpful assistant. Provide a clear and natural language answer to the user based on the tool output provided.", f"Initial user request: {user_content}\nExecuted tool output: {text_result}", model='qwen3.8:27b')
+            final_response = await llm.acall("You are a helpful assistant. Provide a clear and natural language answer to the user based on the tool output provided.", f"Initial user request: {user_content}\nExecuted tool output: {text_result}", model='qwen3.8:27b')
             return final_response.get('content', 'I was unable to process the request.')
 
         elif action == "read_resource":

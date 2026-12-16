@@ -4,7 +4,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from discord.ext import commands
 from ollama_config import OllamaConfig
 from common.conf_manager import cfg, Utils
-from common.llm_client import llm, llm_async
+from common.llm_client import llm
 from discord_janitor import DiscordJanitor
 from whisper_engine import WhisperEngine
 from pathlib import Path
@@ -270,7 +270,7 @@ class DiscordBot(commands.Bot):
     async def transcribe_audio(self, m):
         text = None
         try:
-            result = await llm_async.transcribe(m.attachments[0].url)
+            result = await llm.atranscribe(m.attachments[0].url)
             text = result['content']
         except Exception as e:
             logger.warning(f"Remote transcription failed: {e}")
