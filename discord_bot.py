@@ -1,5 +1,6 @@
 import discord, asyncio, threading, queue, traceback, os, subprocess, requests
 import tempfile
+import base64
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from discord.ext import commands
 from common.conf_manager import cfg, Utils
@@ -18,6 +19,12 @@ logger = logging.getLogger(__name__)
 
 MAX_TEXT_FILE_SIZE = 1024 * 1024
 MAX_TEXT_FILE_CHARS = 50000
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+IMAGE_MIME_TYPES = {
+    '.avif': 'image/avif', '.bmp': 'image/bmp', '.gif': 'image/gif',
+    '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg', '.png': 'image/png',
+    '.tif': 'image/tiff', '.tiff': 'image/tiff', '.webp': 'image/webp',
+}
 
 # --- Choice polls (fixed in code) ---
 POLL_OPTION_MAX = 9          # detected choices, + 'Cancel' = 10 answers (Discord limit)
@@ -39,8 +46,11 @@ class DiscordBot(commands.Bot):
         command_help(self, m) : Send help text to the message channel.
         execute_command(self, m) : Execute bot commands like !archive_clean, !restart, !reboot.
         on_message(self, m) : Handle incoming messages from users.
-        handle_channel(self, m) : Handle a channel message (topic = configuration).
-        handle_channel_no_memory(self, m) : Alias for handle_channel.
+        on_guild_channel_update(self, before, after) : Announce topic option changes made outside the bot commands.
+        normalize_all_topics(self) : Force-complete default topic options on every conversation channel.
+        _is_conversation_channel(self, channel) : True for channels routed to the conversation handlers.
+        handle_channel(self, m, image_parts=None) : Handle a channel message (topic = configuration).
+        handle_channel_no_memory(self, m, image_parts=None) : Alias for handle_channel.
         on_raw_poll_vote_add(self, raw) : Forward a choice-poll vote (or cancellation) to the conversation.
         send_smart_split(self, channel, text, limit, files) : Split and send large messages.
     """
@@ -166,6 +176,7 @@ class DiscordBot(commands.Bot):
 
             self.whisper_ready = True
             self.initialized = True
+            asyncio.create_task(self.normalize_all_topics())
         else:
             logger.info('Reconnection detected, skipping initialization.')
 
@@ -236,7 +247,33 @@ class DiscordBot(commands.Bot):
             cmd = command_config.cmd if hasattr(command_config, 'cmd') else command_config.get('cmd')
             return cmd, None
 
+    @staticmethod
+    def _topic_feature_options(topic):
+        _prompt, _model, _temperature, web_search, tools = owui.topic_params(topic or '')
+        return web_search, tuple(tools)
+
+    async def on_guild_channel_update(self, before, after):
+        before_topic = getattr(before, 'topic', None) or ''
+        after_topic = getattr(after, 'topic', None) or ''
+        if before_topic == after_topic:
+            return
+        logger.info(f'Channel topic updated ({after.name}, {after.id}): {before_topic!r} -> {after_topic!r}')
+        before_opts = self._topic_feature_options(before_topic)
+        after_opts = self._topic_feature_options(after_topic)
+        if before_opts == after_opts:
+            return
+        web_search, tools = after_opts
+        summary = [f'websearch: {"on" if web_search else "off"}']
+        if tools:
+            summary.append(f'tools: {", ".join(tools)}')
+        try:
+            await after.send(f'Mise à jour du topic détectée — options actives : {", ".join(summary)}.')
+        except Exception as e:
+            logger.warning(f'Could not announce topic update on {after.id}: {e}')
+
     async def execute_command(self, m):
+        parts = m.content.strip().split()
+        cmd_key = parts[0].lower() if parts else ''
         if m.content == '!clean':
             await self.clean_channel(m.channel)
         elif m.content == '!reset':
@@ -262,6 +299,27 @@ class DiscordBot(commands.Bot):
                 channel=m.channel,
                 text=f'skillist'
             )
+        elif cmd_key == '!tools':
+            try:
+                tools = await owui.list_tools()
+            except Exception as e:
+                logger.error(f'Tools listing failed: {e}')
+                await self.send_smart_split(channel=m.channel, text=f'Erreur lors de la récupération des tools : {e}')
+                return
+            if not tools:
+                await self.send_smart_split(channel=m.channel, text='Aucun tool disponible côté OpenWebUI.')
+                return
+            lines = ['Tools disponibles — à activer dans le topic du salon (`tools: id1, id2`) :']
+            for tool in tools:
+                description = tool['description']
+                if len(description) > 120:
+                    description = f'{description[:120]}…'
+                suffix = f' — {description}' if description else ''
+                lines.append(f'• `{tool["id"]}` : {tool["name"]}{suffix}')
+            await self.send_smart_split(channel=m.channel, text='\n'.join(lines))
+        elif cmd_key == '!topic':
+            topic = getattr(m.channel, 'topic', '') or ''
+            await self.send_smart_split(channel=m.channel, text=f'Options du topic :\n{topic or "(vide)"}')
         else:
             for command_name, command_config in vars(self.discord_cmdlist).items():
                 if m.content.strip() == f'!{command_name}':
@@ -330,6 +388,7 @@ class DiscordBot(commands.Bot):
     async def process_attachments(self, m):
         transcriptions = []
         attachment_content = []
+        image_parts = []
         has_text_file = False
         unsupported = []
 
@@ -347,6 +406,21 @@ class DiscordBot(commands.Bot):
                 elif attachment_type == 'pdf':
                     attachment_content.append(
                         f'[PDF attachment: {attachment.filename}]\n{attachment.url}'
+                    )
+                elif attachment_type == 'image':
+                    data = await attachment.read()
+                    if len(data) > MAX_IMAGE_BYTES:
+                        raise ValueError('Images are limited to 10 MB.')
+                    mime = attachment.content_type or IMAGE_MIME_TYPES.get(
+                        Path(attachment.filename or '').suffix.lower(), 'image/png'
+                    )
+                    encoded = base64.b64encode(data).decode()
+                    image_parts.append({
+                        'type': 'image_url',
+                        'image_url': {'url': f'data:{mime};base64,{encoded}'},
+                    })
+                    attachment_content.append(
+                        f'[Attached image: {attachment.filename}]'
                     )
                 elif attachment_type == 'text':
                     text = await self._read_text_attachment(attachment)
@@ -378,7 +452,7 @@ class DiscordBot(commands.Bot):
         if message_parts:
             m.content = '\n\n'.join(message_parts)
         logger.info(f'Processed attachments for message {m.id}. Updated content length: {len(m.content)}\n{m.content}')
-        return bool((m.content or '').strip())
+        return image_parts
 
     async def on_message(self, m):
         if m.content.startswith('!'):
@@ -388,8 +462,9 @@ class DiscordBot(commands.Bot):
         if m.author == self.user:
             return
 
+        ow_images = []
         if m.attachments:
-            await self.process_attachments(m)
+            ow_images = await self.process_attachments(m)
 
         if m.channel.name.startswith('note-'):
             return
@@ -410,14 +485,46 @@ class DiscordBot(commands.Bot):
             if m.channel.name.startswith("skills"):
                 await self.handle_skills(m)
             elif m.channel.name.startswith(cfg.bot.channels.os_prefix):
-                await self.handle_channel_no_memory(m)
+                await self.handle_channel_no_memory(m, image_parts=ow_images)
             else:
-                await self.handle_channel(m)
+                await self.handle_channel(m, image_parts=ow_images)
 
-    async def handle_channel(self, m):
+    def _is_conversation_channel(self, channel):
+        name = getattr(channel, 'name', '') or ''
+        if name.startswith('note-') or name.startswith('skills'):
+            return False
+        if name.startswith(tuple(self.plugin_name_list)):
+            return False
+        ignore_prefixes = tuple(vars(cfg.bot.ignore_channel).values())
+        if ignore_prefixes and name.startswith(ignore_prefixes):
+            return False
+        return True
+
+    async def normalize_all_topics(self):
+        """Force-complete default topic options (websearch/tools/prompt) on conversation channels."""
+        updated = 0
+        for channel in self.get_all_channels():
+            if not isinstance(getattr(channel, 'topic', None), str):
+                continue
+            if not self._is_conversation_channel(channel):
+                continue
+            new_topic, changed = owui.normalize_topic(channel.topic)
+            if not changed:
+                continue
+            try:
+                await channel.edit(topic=new_topic)
+                updated += 1
+                logger.info(f'Topic defaults applied on {channel.name} ({channel.id}).')
+            except Exception as e:
+                logger.warning(f'Topic normalization skipped on {channel.name} ({channel.id}): {e}')
+        logger.info(f'Topic defaults normalization done: {updated} channel(s) updated.')
+
+    async def handle_channel(self, m, image_parts=None):
         content = (m.content or '').strip()
-        if not content:
+        if not content and not image_parts:
             return
+        if not content:
+            content = '[Image jointe]'
 
         topic = getattr(m.channel, 'topic', '') or ''
         try:
@@ -432,8 +539,15 @@ class DiscordBot(commands.Bot):
             except Exception as e:
                 logger.error(f'Topic update failed on {m.channel.id}: {e}')
 
+        normalized, changed = owui.normalize_topic(new_topic if new_topic else topic)
+        if changed:
+            try:
+                await m.channel.edit(topic=normalized)
+            except Exception as e:
+                logger.warning(f'Topic normalization failed on {m.channel.id}: {e}')
+
         try:
-            reply = await owui.ask(chat_id, topic, content)
+            reply = await owui.ask(chat_id, topic, content, image_parts=image_parts)
         except Exception as e:
             logger.error(f'Conversation failed: {e}')
             await m.channel.send(f'<@!{m.author.id}> Erreur conversation : {e}')
@@ -444,8 +558,8 @@ class DiscordBot(commands.Bot):
         await self.send_smart_split(channel=m.channel, text=reply)
         await self._maybe_send_choice_poll(m.channel, reply)
 
-    async def handle_channel_no_memory(self, m):
-        await self.handle_channel(m)
+    async def handle_channel_no_memory(self, m, image_parts=None):
+        await self.handle_channel(m, image_parts=image_parts)
 
     async def _send_poll_choice(self, channel, choice):
         try:
@@ -563,43 +677,51 @@ class DiscordBot(commands.Bot):
             await m.channel.send('No skills found.')
 
     async def send_smart_split(self, channel, text, limit=1900, files=None):
-        in_code = False
-        lang = ''
-        remaining_text = text if text else ''
-        chunks = []
-        while remaining_text:
-            if len(remaining_text) <= limit:
-                chunk, remaining_text = remaining_text, ''
-            else:
-                cut = remaining_text.rfind('\n\n', 0, limit)
-                if cut < limit * 0.5:
-                    cut = remaining_text.rfind('\n', 0, limit)
-                if cut < limit * 0.5:
-                    cut = remaining_text.rfind(' ', 0, limit)
-                cut = cut if cut != -1 else limit
-                chunk, remaining_text = remaining_text[:cut], remaining_text[cut:]
+        discord_files = files if files else []
+        remaining = text if text else ''
 
-            ticks = chunk.count('```')
-            if in_code:
-                if ticks % 2 != 0:
-                    in_code = False
-                else:
-                    chunk += '\n```'
-                    remaining_text = f'```{lang}\n' + remaining_text
-            elif ticks % 2 != 0:
-                in_code = True
-                last = chunk.rfind('```')
-                nl = chunk.find('\n', last)
-                lang = chunk[last+3:nl] if nl != -1 else ''
-                chunk += '\n```'
-                remaining_text = f'```{lang}\n' + remaining_text
-            chunks.append(chunk)
-            discord_files = files if files else []
-
-        if not chunks:
+        if not remaining:
             if discord_files:
                 await channel.send(files=discord_files)
             return
+
+        chunks = []
+        in_code = False
+        lang = ''
+
+        while remaining:
+            if len(remaining) <= limit:
+                cut = len(remaining)
+            else:
+                cut = remaining.rfind('\n\n', 0, limit)
+                if cut < limit * 0.5:
+                    cut = remaining.rfind('\n', 0, limit)
+                if cut < limit * 0.5:
+                    cut = remaining.rfind(' ', 0, limit)
+                cut = cut if cut != -1 else limit
+            chunk, remaining = remaining[:cut], remaining[cut:]
+
+            # Scan the ORIGINAL chunk fences to find the code state at its end.
+            start_in_code, start_lang = in_code, lang
+            end_in_code, end_lang = start_in_code, start_lang
+            pos = chunk.find('```')
+            while pos != -1:
+                if not end_in_code:
+                    nl = chunk.find('\n', pos)
+                    end_lang = chunk[pos + 3:nl] if nl != -1 else chunk[pos + 3:].strip()
+                    end_in_code = True
+                else:
+                    end_in_code = False
+                    end_lang = ''
+                pos = chunk.find('```', pos + 3)
+
+            # Re-open the block at the start and close it at the end when needed,
+            # so every sent chunk is self-contained valid markdown.
+            prefix = f'```{start_lang}\n' if start_in_code else ''
+            suffix = '\n```' if end_in_code else ''
+            chunks.append(prefix + chunk + suffix)
+
+            in_code, lang = end_in_code, end_lang
 
         for i, chunk in enumerate(chunks):
             is_last = (i == len(chunks) - 1)

@@ -7,6 +7,9 @@ AUDIO_EXTENSIONS = {
 TEXT_EXTENSIONS = {
     '.csv', '.json', '.log', '.md', '.text', '.txt', '.xml', '.yaml', '.yml'
 }
+IMAGE_EXTENSIONS = {
+    '.avif', '.bmp', '.gif', '.jpeg', '.jpg', '.png', '.tif', '.tiff', '.webp'
+}
 
 
 def classify_attachment(filename, content_type=None, *, is_voice_message=False):
@@ -20,6 +23,8 @@ def classify_attachment(filename, content_type=None, *, is_voice_message=False):
         return 'audio'
     if media_type == 'application/pdf' or suffix == '.pdf':
         return 'pdf'
+    if media_type.startswith('image/') or suffix in IMAGE_EXTENSIONS:
+        return 'image'
     if media_type.startswith('text/') or suffix in TEXT_EXTENSIONS:
         return 'text'
     return 'other'
