@@ -3,7 +3,7 @@ Discord bot with a FastAPI API for notifications and status, and conversations c
 The repository also includes attachment processing, channel cleanup, and plugins.
 
 ## Features
-- LLM replies to Discord messages, with an optional prompt in the channel topic.
+- LLM replies to Discord messages; the channel topic configures the conversation (prompt, model, soul, temperature, websearch).
 - `GET /status` and `POST /send` API endpoints for status and notifications.
 - Local fallback audio transcription and reading of text attachments.
 - Plugins loaded from `plugins/` and periodic cleanup of temporary channels.
@@ -39,6 +39,7 @@ Check the local API (example port):
 curl http://127.0.0.1:8000/status
 ```
 In Discord, send a message in a supported channel to query the LLM; `!help` displays the configured text.
+Channel topic: `model: <id> | soul: <persona> | temperature: <value> | websearch: true --- <system prompt>`. `websearch` needs web search enabled in OpenWebUI (admin **Settings > Web Search**).
 
 ## Structure
 ```text

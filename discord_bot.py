@@ -2,25 +2,34 @@ import discord, asyncio, threading, queue, traceback, os, subprocess, requests
 import tempfile
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from discord.ext import commands
-from ollama_config import OllamaConfig
 from common.conf_manager import cfg, Utils
 from common.llm_client import llm
+from common.owui_client import owui
 from discord_janitor import DiscordJanitor
 from whisper_engine import WhisperEngine
 from pathlib import Path
 from attachment_router import classify_attachment
 import importlib
 import logging
+import re
+from datetime import timedelta
 
 logger = logging.getLogger(__name__)
 
 MAX_TEXT_FILE_SIZE = 1024 * 1024
 MAX_TEXT_FILE_CHARS = 50000
 
+# --- Choice polls (fixed in code) ---
+POLL_OPTION_MAX = 9          # detected choices, + 'Cancel' = 10 answers (Discord limit)
+POLL_ANSWER_MAX_CHARS = 55   # Discord poll answer text limit
+POLL_QUESTION_MAX_CHARS = 300
+POLL_DURATION = timedelta(hours=1)
+POLL_CANCEL_OPTION = 'Cancel'
+
 class DiscordBot(commands.Bot):
     """Discord Bot for AI-powered chat interactions
 
-    Role: Manages Discord bot operations, LLM integration, and multiroom messaging.
+    Role: Manages Discord bot operations and channel message routing.
 
     Methods:
         __init__(self, *args, **kwargs) : Initialize the Discord bot client.
@@ -30,10 +39,9 @@ class DiscordBot(commands.Bot):
         command_help(self, m) : Send help text to the message channel.
         execute_command(self, m) : Execute bot commands like !archive_clean, !restart, !reboot.
         on_message(self, m) : Handle incoming messages from users.
-        handle_channel(self, m) : Process messages in configured channels with memory.
-        handle_channel_no_memory(self, m) : Alias for handle_channel without memory.
-        llm_worker(self, loop) : Worker thread for LLM request processing.
-        get_config_from_topic(self, topic) : Parse topic string into OllamaConfig.
+        handle_channel(self, m) : Handle a channel message (topic = configuration).
+        handle_channel_no_memory(self, m) : Alias for handle_channel.
+        on_raw_poll_vote_add(self, raw) : Forward a choice-poll vote (or cancellation) to the conversation.
         send_smart_split(self, channel, text, limit, files) : Split and send large messages.
     """
     def __init__(self, *args, **kwargs):
@@ -43,9 +51,9 @@ class DiscordBot(commands.Bot):
         intents.message_content = True
         super().__init__(command_prefix="!", intents=intents, *args, **kwargs)
         self.initialized = False
-        self.llm_queue = queue.Queue()
-        self.worker_thread = None
         self.pending_autostarts = []
+        # Transient registry of choice polls (message_id -> info), never persisted.
+        self.active_polls = {}
         self.janitor = None
         self.whisper = None
         self.whisper_ready = False
@@ -141,10 +149,6 @@ class DiscordBot(commands.Bot):
                     logger.error(f'Could not load DiscordJanitor: {e}')
 
             loop = asyncio.get_running_loop()
-            if not self.worker_thread:
-                self.worker_thread = threading.Thread(target=self.llm_worker, args=(loop,), daemon=True)
-                self.worker_thread.start()
-                logger.info('LLM Worker thread started.')
 
             if not self.scheduler.running:
                 self.scheduler._eventloop = loop 
@@ -235,6 +239,19 @@ class DiscordBot(commands.Bot):
     async def execute_command(self, m):
         if m.content == '!clean':
             await self.clean_channel(m.channel)
+        elif m.content == '!reset':
+            topic = getattr(m.channel, 'topic', '') or ''
+            new_topic = owui.remove_token(topic)
+            try:
+                await m.channel.edit(topic=new_topic)
+            except Exception as e:
+                logger.error(f'!reset failed on {m.channel.id}: {e}')
+                await self.send_smart_split(channel=m.channel, text=f'Erreur lors du reset du topic : {e}')
+                return
+            await self.send_smart_split(
+                channel=m.channel,
+                text='Token supprimé : une nouvelle conversation sera créée au prochain message.'
+            )
         elif m.content == '!skillist':
             await self.send_smart_split(
                 channel=m.channel,
@@ -398,83 +415,152 @@ class DiscordBot(commands.Bot):
                 await self.handle_channel(m)
 
     async def handle_channel(self, m):
-        done = asyncio.Event()
-        self.llm_queue.put({
-            'channel_name': m.channel.name,
-            'topic': getattr(m.channel, 'topic', ''),
-            'content': m.content,
-            'author_id': m.author.id,
-            'message_id': m.id,
-            'done_event': done
-        })
+        content = (m.content or '').strip()
+        if not content:
+            return
+
+        topic = getattr(m.channel, 'topic', '') or ''
         try:
-            await asyncio.wait_for(done.wait(), timeout=90.0)
-        except asyncio.TimeoutError:
-            logger.info(f'Timeout: {m.id}')
+            chat_id, new_topic = await owui.resolve(topic, m.channel.name)
+        except Exception as e:
+            logger.error(f'Conversation setup failed: {e}')
+            await m.channel.send(f'<@!{m.author.id}> Erreur conversation : {e}')
+            return
+        if new_topic:
+            try:
+                await m.channel.edit(topic=new_topic)
+            except Exception as e:
+                logger.error(f'Topic update failed on {m.channel.id}: {e}')
+
+        try:
+            reply = await owui.ask(chat_id, topic, content)
+        except Exception as e:
+            logger.error(f'Conversation failed: {e}')
+            await m.channel.send(f'<@!{m.author.id}> Erreur conversation : {e}')
+            return
+
+        if not reply:
+            return
+        await self.send_smart_split(channel=m.channel, text=reply)
+        await self._maybe_send_choice_poll(m.channel, reply)
 
     async def handle_channel_no_memory(self, m):
         await self.handle_channel(m)
-    
+
+    async def _send_poll_choice(self, channel, choice):
+        try:
+            topic = getattr(channel, 'topic', '') or ''
+            await owui.forward_choice(topic, choice, channel_id=channel.id)
+        except Exception as e:
+            logger.error(f'Poll choice forwarding failed: {e}')
+
+
+    _OPTION_LINE_RE = re.compile(r'^\s*(\d{1,2}|[A-Za-zA-Z])\s*[.)\]]\s+(\S.*)$')
+
+    @classmethod
+    def _extract_poll_options(cls, text):
+        question_lines = []
+        matches = []
+        for line in (text or '').splitlines():
+            match = cls._OPTION_LINE_RE.match(line)
+            if match:
+                matches.append((match.group(1), match.group(2).strip()))
+            elif not matches:
+                question_lines.append(line)
+        if len(matches) < 2:
+            return None, None
+        best, current, prev_label = [], [], None
+        for label, option_text in matches:
+            if prev_label is not None and cls._is_next_label(prev_label, label):
+                current.append((label, option_text))
+            else:
+                current = [(label, option_text)]
+            if len(current) > len(best):
+                best = list(current)
+            prev_label = label
+        if len(best) < 2:
+            return None, None
+        question = ' '.join(line.strip() for line in question_lines if line.strip())
+        question = question[:POLL_QUESTION_MAX_CHARS] or 'Quelle option choisissez-vous ?'
+        return question, best[:POLL_OPTION_MAX]
+
+    @staticmethod
+    def _is_next_label(prev, label):
+        if prev.isdigit() and label.isdigit():
+            return int(label) == int(prev) + 1
+        if prev.isalpha() and label.isalpha():
+            return ord(label.upper()) == ord(prev.upper()) + 1
+        return False
+
+    @staticmethod
+    def _truncate_poll_text(text):
+        if len(text) <= POLL_ANSWER_MAX_CHARS:
+            return text
+        return text[:POLL_ANSWER_MAX_CHARS - 1] + '…'
+
+    async def _maybe_send_choice_poll(self, channel, reply):
+        question, options = self._extract_poll_options(reply)
+        if not options:
+            return
+        try:
+            poll = discord.Poll(question=question, duration=POLL_DURATION)
+            for _label, option_text in options:
+                poll.add_answer(text=self._truncate_poll_text(option_text))
+            poll.add_answer(text=POLL_CANCEL_OPTION, emoji='❌')
+            message = await channel.send(poll=poll)
+        except Exception as e:
+            logger.error(f'Poll creation failed in channel {channel.id}: {e}')
+            return
+        stale = [mid for mid, info in self.active_polls.items() if info['channel_id'] == channel.id]
+        for mid in stale:
+            self.active_polls.pop(mid, None)
+        self.active_polls[message.id] = {
+            'channel_id': channel.id,
+            'answers': {answer.id: answer.text for answer in poll.answers},
+            'labels': {self._truncate_poll_text(option_text): label for label, option_text in options},
+        }
+
+    async def on_raw_poll_vote_add(self, raw):
+        poll_info = self.active_polls.get(raw.message_id)
+        if not poll_info or raw.channel_id != poll_info['channel_id']:
+            return
+        answer_text = poll_info['answers'].get(raw.answer_id)
+        if answer_text is None:
+            return
+        if answer_text == POLL_CANCEL_OPTION:
+            self.active_polls.pop(raw.message_id, None)
+            try:
+                await self.http.end_poll(raw.channel_id, raw.message_id)
+            except Exception as e:
+                logger.warning(f'Could not end cancelled poll {raw.message_id}: {e}')
+            channel = self.get_channel(raw.channel_id)
+            if channel:
+                await channel.send('Sondage annulé.')
+            return
+        self.active_polls.pop(raw.message_id, None)
+        try:
+            channel = self.get_channel(raw.channel_id) or await self.fetch_channel(raw.channel_id)
+        except Exception as e:
+            logger.error(f'Poll vote: channel {raw.channel_id} unreachable: {e}')
+            return
+        label = poll_info['labels'].get(answer_text, '')
+        choice = f'{label}) {answer_text}' if label else answer_text
+        await self._send_poll_choice(channel, choice)
+
+    async def on_message_delete(self, message):
+        poll_info = self.active_polls.pop(message.id, None)
+        if not poll_info:
+            return
+        channel = self.get_channel(poll_info['channel_id'])
+        if channel:
+            await channel.send('Sondage annulé.')
+
     async def handle_skills(self, m):
         result = await asyncio.to_thread(Utils.call_ask, m.content)
         if result:
             await self.send_smart_split(channel=m.channel, text=f'{result}')
         else:
             await m.channel.send('No skills found.')
-
-    def llm_worker(self, loop):
-        while True:
-            task = self.llm_queue.get()
-            if not task:
-                break
-            try:
-                conf = self.get_config_from_topic(task['topic'])
-                res = llm.call(conf.system_prompt, task['content'], model='Qwen4-35B-A3B', mode='creative', timeout=300)
-                res = res['content']
-
-                loop.call_soon_threadsafe(task['done_event'].set)
-                payload = {
-                    'channel_name': task['channel_name'],
-                    'msg': f'<@!{task["author_id"]}> {res}',
-                    'reply_to': task['message_id']
-                }
-                requests.post(f'http://127.0.0.1:{cfg.common.discord.port}/send', json=payload, timeout=15)
-            except:
-                traceback.print_exc()
-            finally:
-                self.llm_queue.task_done()
-
-    def get_config_from_topic(self, topic: str) -> OllamaConfig:
-        config = OllamaConfig()
-        if not topic:
-            return config
-
-        header, _, system_prompt = topic.partition('---')
-        if system_prompt:
-            config.system_prompt = system_prompt.strip()
-
-        raw_pairs = [item.split(':', 1) for item in header.split('|') if ':' in item]
-        settings = {k.strip().lower(): v.strip() for k, v in raw_pairs}
-
-        if 'model' in settings:
-            config.model = settings.pop('model')
-        if 'soul' in settings:
-            config.personality = settings.pop('soul')
-        if 'profile' in settings:
-            config.set_profile(settings.pop('profile'))
-        for key, value in settings.items():
-            if key in config.options:
-                orig_type = type(config.options[key])
-                try:
-                    if orig_type == bool:
-                        config.options[key] = value.lower() == 'true'
-                    else:
-                        config.options[key] = orig_type(value)
-                except (ValueError, TypeError):
-                    pass 
-            else:
-                config.options[key] = value
-        return config
 
     async def send_smart_split(self, channel, text, limit=1900, files=None):
         in_code = False
